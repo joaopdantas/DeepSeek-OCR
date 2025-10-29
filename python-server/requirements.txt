@@ -1,10 +1,5 @@
-torch==2.6.0
-transformers==4.46.3
-tokenizers==0.20.3
-einops
-addict
-easydict
-flash-attn==2.7.3
+vllm
+pillow
+pdf2image
 flask
 flask-cors
-pillow

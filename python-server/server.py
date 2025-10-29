@@ -1,60 +1,63 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from PIL import Image
-import torch
-from transformers import AutoModel, AutoTokenizer
+from vllm import LLM, SamplingParams
+from vllm.model_executor.models.deepseek_ocr import NGramPerReqLogitsProcessor
+from pdf2image import convert_from_path
 import io
-import base64
 import os
+import tempfile
 
 app = Flask(__name__)
 CORS(app)
 
-# Global variables to store the model and tokenizer
-model = None
-tokenizer = None
+# Global variable to store the model
+llm = None
 
 def load_model():
-    """Load the DeepSeek-OCR model and tokenizer"""
-    global model, tokenizer
+    """Load the DeepSeek-OCR model using vLLM"""
+    global llm
 
-    print("Loading DeepSeek-OCR model...")
+    print("Loading DeepSeek-OCR model with vLLM...")
     print("This may take a few minutes on first run...")
 
-    model_name = "deepseek-ai/DeepSeek-OCR"
-
-    # Load tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-
-    # Load model - adjust device based on your hardware
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Using device: {device}")
-
-    model = AutoModel.from_pretrained(
-        model_name,
-        trust_remote_code=True,
-        torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32
+    # Initialize vLLM model
+    llm = LLM(
+        model="deepseek-ai/DeepSeek-OCR",
+        enable_prefix_caching=False,
+        mm_processor_cache_gb=0,
+        logits_processors=[NGramPerReqLogitsProcessor]
     )
 
-    if device == "cuda":
-        model = model.cuda()
-
-    model.eval()
     print("Model loaded successfully!")
+
+def process_pdf(pdf_path, dpi=300):
+    """Convert PDF to images"""
+    print(f"Converting PDF to images at {dpi} DPI...")
+    images = convert_from_path(pdf_path, dpi=dpi)
+    print(f"Converted PDF to {len(images)} pages")
+    return images
+
+def process_image_file(file_path):
+    """Load and convert image file to RGB"""
+    image = Image.open(file_path)
+    if image.mode != 'RGB':
+        image = image.convert('RGB')
+    return image
 
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint"""
     return jsonify({
         "status": "healthy",
-        "model_loaded": model is not None
+        "model_loaded": llm is not None
     })
 
 @app.route('/ocr', methods=['POST'])
 def process_ocr():
-    """Process OCR request"""
+    """Process OCR request for images or PDFs"""
     try:
-        if model is None or tokenizer is None:
+        if llm is None:
             return jsonify({"error": "Model not loaded"}), 500
 
         # Get the file from the request
@@ -62,46 +65,76 @@ def process_ocr():
             return jsonify({"error": "No file provided"}), 400
 
         file = request.files['file']
-        prompt = request.form.get('prompt', '<image>\n<|grounding|>Convert the document to markdown.')
+        prompt = request.form.get('prompt', '<image>\nFree OCR.')
+        dpi = int(request.form.get('dpi', 300))  # DPI for PDF conversion
 
-        # Read and process the image
-        image_bytes = file.read()
-        image = Image.open(io.BytesIO(image_bytes))
+        # Get file extension
+        filename = file.filename.lower() if file.filename else ''
+        is_pdf = filename.endswith('.pdf')
 
-        # Convert image to RGB if needed
-        if image.mode != 'RGB':
-            image = image.convert('RGB')
+        # Create temporary directory for processing
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_file_path = os.path.join(temp_dir, 'input_file')
+            file.save(temp_file_path)
 
-        print(f"Processing image with prompt: {prompt}")
+            print(f"Processing {'PDF' if is_pdf else 'image'} with prompt: {prompt}")
 
-        # Process with the model
-        with torch.no_grad():
-            # Prepare inputs
-            inputs = tokenizer(prompt, return_tensors="pt")
+            # Process based on file type
+            if is_pdf:
+                # Convert PDF to images
+                images = process_pdf(temp_file_path, dpi=dpi)
+            else:
+                # Load single image
+                images = [process_image_file(temp_file_path)]
 
-            # Move to appropriate device
-            device = next(model.parameters()).device
-            inputs = {k: v.to(device) for k, v in inputs.items()}
+            # Prepare batch input for vLLM
+            model_input = []
+            for idx, image in enumerate(images):
+                model_input.append({
+                    "prompt": prompt,
+                    "multi_modal_data": {"image": image}
+                })
 
-            # Generate output
-            # Note: The exact inference method may vary based on the model's implementation
-            # Check the model card for specific inference examples
-            outputs = model.generate(
-                **inputs,
-                images=image,
-                max_new_tokens=1024,
-                do_sample=False
+            print(f"Processing {len(images)} image(s)...")
+
+            # Configure sampling parameters
+            sampling_param = SamplingParams(
+                temperature=0.0,
+                max_tokens=8192,
+                extra_args=dict(
+                    ngram_size=30,
+                    window_size=90,
+                    whitelist_token_ids={128821, 128822},  # whitelist: <td>, </td>
+                ),
+                skip_special_tokens=False,
             )
 
-            # Decode the output
-            result = tokenizer.decode(outputs[0], skip_special_tokens=True)
+            # Generate OCR output
+            model_outputs = llm.generate(model_input, sampling_param)
 
-        print(f"OCR completed successfully")
+            # Extract results
+            results = []
+            for idx, output in enumerate(model_outputs):
+                result_text = output.outputs[0].text
+                results.append({
+                    "page": idx + 1 if is_pdf else None,
+                    "text": result_text
+                })
 
-        return jsonify({
-            "result": result,
-            "status": "success"
-        })
+            print(f"OCR completed successfully for {len(results)} page(s)")
+
+            # Return combined result
+            if len(results) == 1:
+                return jsonify({
+                    "result": results[0]["text"],
+                    "status": "success"
+                })
+            else:
+                return jsonify({
+                    "results": results,
+                    "total_pages": len(results),
+                    "status": "success"
+                })
 
     except Exception as e:
         print(f"Error processing OCR: {str(e)}")
@@ -135,7 +168,10 @@ if __name__ == '__main__':
     print(f"  http://{local_ip}:{port}")
     print(f"\nEndpoints:")
     print(f"  GET  /health - Health check")
-    print(f"  POST /ocr    - OCR processing")
+    print(f"  POST /ocr    - OCR processing (supports images and PDFs)")
+    print(f"\nSupported formats:")
+    print(f"  Images: PNG, JPG, JPEG, BMP, GIF, TIFF, WebP")
+    print(f"  Documents: PDF")
     print(f"{'='*60}\n")
 
     app.run(host='0.0.0.0', port=port, debug=False)
