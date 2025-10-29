@@ -21,12 +21,14 @@ def load_model():
     print("Loading DeepSeek-OCR model with vLLM...")
     print("This may take a few minutes on first run...")
 
-    # Initialize vLLM model
+    # Initialize vLLM model with reduced memory settings for 8GB GPU
     llm = LLM(
         model="deepseek-ai/DeepSeek-OCR",
         enable_prefix_caching=False,
         mm_processor_cache_gb=0,
-        logits_processors=[NGramPerReqLogitsProcessor]
+        logits_processors=[NGramPerReqLogitsProcessor],
+        gpu_memory_utilization=0.85,  # Use 85% instead of 90% (6.8GB instead of 7.2GB)
+        max_model_len=4096,  # Reduce context length to save memory
     )
 
     print("Model loaded successfully!")
