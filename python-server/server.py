@@ -21,14 +21,19 @@ def load_model():
     print("Loading DeepSeek-OCR model with vLLM...")
     print("This may take a few minutes on first run...")
 
-    # Initialize vLLM model with reduced memory settings for 8GB GPU
+    # Initialize vLLM model optimized for RTX 3090 (24GB VRAM)
+    # This configuration maximizes throughput and speed
     llm = LLM(
         model="deepseek-ai/DeepSeek-OCR",
-        enable_prefix_caching=False,
-        mm_processor_cache_gb=0,
+        enable_prefix_caching=True,  # Cache common prompts for faster repeat requests
+        mm_processor_cache_gb=2,  # Cache vision processing (2GB for multi-modal)
         logits_processors=[NGramPerReqLogitsProcessor],
-        gpu_memory_utilization=0.85,  # Use 85% instead of 90% (6.8GB instead of 7.2GB)
-        max_model_len=4096,  # Reduce context length to save memory
+        gpu_memory_utilization=0.92,  # Use 92% of 24GB = ~22GB for vLLM
+        max_model_len=8192,  # Support full context (8K tokens)
+        max_num_seqs=4,  # Process up to 4 requests in parallel
+        enforce_eager=False,  # Enable CUDA graphs for 10-30% speedup
+        tensor_parallel_size=1,  # Single GPU
+        dtype="bfloat16",  # Optimal precision for RTX 3090
     )
 
     print("Model loaded successfully!")

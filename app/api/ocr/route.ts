@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest) {
@@ -10,15 +11,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    // Get the local Python server URL from environment variable or use default
-    const pythonServerUrl = process.env.PYTHON_SERVER_URL || "http://localhost:5000";
+    const pythonServerUrl =
+      process.env.PYTHON_SERVER_URL || "http://localhost:5000";
 
-    // Create a new FormData to send to the Python server
+    console.log(`Sending file to ${pythonServerUrl}/ocr:`, {
+      fileName: file.name,
+      fileSize: file.size,
+      fileType: file.type,
+    });
+
     const pythonFormData = new FormData();
     pythonFormData.append("file", file);
-    pythonFormData.append("prompt", prompt || "<image>\n<|grounding|>Convert the document to markdown.");
+    pythonFormData.append(
+      "prompt",
+      prompt || "<image>\n<|grounding|>Convert the document to markdown."
+    );
 
-    // Call the local Python server
     const pythonResponse = await fetch(`${pythonServerUrl}/ocr`, {
       method: "POST",
       body: pythonFormData,
@@ -27,15 +35,6 @@ export async function POST(request: NextRequest) {
     if (!pythonResponse.ok) {
       const errorText = await pythonResponse.text();
       console.error("Python server error:", errorText);
-
-      // Check if server is unavailable
-      if (pythonResponse.status === 503 || pythonResponse.status === 500) {
-        return NextResponse.json(
-          { error: "OCR service is unavailable. Make sure the Python server is running on port 5000." },
-          { status: 503 }
-        );
-      }
-
       return NextResponse.json(
         { error: `Python server error: ${errorText}` },
         { status: pythonResponse.status }
@@ -44,20 +43,43 @@ export async function POST(request: NextRequest) {
 
     const result = await pythonResponse.json();
 
-    return NextResponse.json({ result: result.result || result.error || "No result returned" });
-  } catch (error) {
-    console.error("Error processing request:", error);
+    // ADD THIS: Log the full response
+    console.log("Full Python response:", JSON.stringify(result, null, 2));
 
-    // Check if it's a connection error to the Python server
-    if (error instanceof TypeError && error.message.includes("fetch")) {
-      return NextResponse.json(
-        { error: "Cannot connect to Python server. Make sure it's running on http://localhost:5000" },
-        { status: 503 }
-      );
+    // Check what we actually got
+    if (result.status === "success") {
+      if (result.result) {
+        console.log(
+          "Single page result:",
+          result.result.substring(0, 100) + "..."
+        );
+        return NextResponse.json({ result: result.result });
+      } else if (result.results) {
+        // Multi-page PDF
+        console.log(`Multi-page result: ${result.total_pages} pages`);
+        const combinedText = result.results
+          .map((r: any) => r.text)
+          .join("\n\n---\n\n");
+        return NextResponse.json({ result: combinedText });
+      }
     }
 
+    // If we get here, something unexpected happened
+    console.error("Unexpected response structure:", result);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unknown error occurred" },
+      {
+        error: "Unexpected response from OCR service",
+        debug: result,
+      },
+      { status: 500 }
+    );
+  } catch (error) {
+    console.error("Error processing request:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error ? error.message : "Unknown error occurred",
+      },
       { status: 500 }
     );
   }
