@@ -1,5 +1,0 @@
-vllm
-pillow
-pdf2image
-flask
-flask-cors
