@@ -114,7 +114,7 @@ def load_model():
             torch_dtype=dtype,
         )
         if not use_cpu:
-            model_kwargs["_attn_implementation"] = "flash_attention_2"
+            model_kwargs["_attn_implementation"] = "eager"
 
         model = AutoModel.from_pretrained("deepseek-ai/DeepSeek-OCR", **model_kwargs)
         if not use_cpu:
@@ -156,6 +156,7 @@ def process_image_file(file_path):
 def _transformers_infer(images, prompt, temp_dir, base_size, image_size, crop_mode):
     """Run inference using the Transformers fallback."""
     results = []
+
     for idx, image in enumerate(images):
         temp_image_path = os.path.join(temp_dir, f"transformers_input_{idx}.png")
         if image.mode != "RGB":
@@ -165,6 +166,7 @@ def _transformers_infer(images, prompt, temp_dir, base_size, image_size, crop_mo
         page_output_dir = os.path.join(temp_dir, f"output_page_{idx}")
         os.makedirs(page_output_dir, exist_ok=True)
 
+        # Run DeepSeek-OCR inference and let it save files as it wants
         hf_model.infer(
             hf_tokenizer,
             prompt=prompt,
@@ -177,20 +179,30 @@ def _transformers_infer(images, prompt, temp_dir, base_size, image_size, crop_mo
             test_compress=False,
         )
 
+        # Try to find any text/markdown file in the output directory
         result_text = None
-        for candidate in ("result.mmd", "result.txt", "result.md"):
-            candidate_path = os.path.join(page_output_dir, candidate)
-            if os.path.exists(candidate_path):
-                with open(candidate_path, "r", encoding="utf-8") as f:
+        try:
+            candidates = [
+                name
+                for name in os.listdir(page_output_dir)
+                if name.lower().endswith((".mmd", ".md", ".txt"))
+            ]
+            candidates.sort()  # deterministic order
+
+            if candidates:
+                first_file = os.path.join(page_output_dir, candidates[0])
+                with open(first_file, "r", encoding="utf-8") as f:
                     result_text = f.read()
-                break
+        except Exception as e:
+            print(f"Error reading OCR result files for page {idx + 1}: {e}")
 
         results.append({
             "page": idx + 1 if len(images) > 1 else None,
-            "text": result_text
+            "text": result_text,
         })
 
     return results
+
 
 @app.route('/health', methods=['GET'])
 def health():

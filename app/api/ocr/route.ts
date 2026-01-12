@@ -1,5 +1,17 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { NextRequest, NextResponse } from "next/server";
+import { Agent, setGlobalDispatcher } from "undici";
+
+// Make sure this runs in the Node.js runtime
+export const runtime = "nodejs";
+
+// Disable / extend undici timeouts so long OCR jobs don't fail
+setGlobalDispatcher(
+  new Agent({
+    headersTimeout: 0, // 0 = no timeout waiting for response headers
+    bodyTimeout: 0,    // 0 = no timeout while reading the body
+  })
+);
 
 export async function POST(request: NextRequest) {
   try {
@@ -12,7 +24,7 @@ export async function POST(request: NextRequest) {
     }
 
     const pythonServerUrl =
-      process.env.PYTHON_SERVER_URL || "http://localhost:5000";
+      process.env.PYTHON_SERVER_URL || "http://127.0.0.1:5000";
 
     console.log(`Sending file to ${pythonServerUrl}/ocr:`, {
       fileName: file.name,
@@ -24,17 +36,21 @@ export async function POST(request: NextRequest) {
     pythonFormData.append("file", file);
     pythonFormData.append(
       "prompt",
-      prompt || "<image>\n<|grounding|>Convert the document to markdown."
+      prompt ||
+        "<image>\n<|grounding|>Convert the document to markdown."
     );
 
     const pythonResponse = await fetch(`${pythonServerUrl}/ocr`, {
       method: "POST",
       body: pythonFormData,
+      // This flag is sometimes needed with Node 18+/20 streaming
+      // @ts-ignore
+      duplex: "half",
     });
 
     if (!pythonResponse.ok) {
-      const errorText = await pythonResponse.text();
-      console.error("Python server error:", errorText);
+      const errorText = await pythonResponse.text().catch(() => "");
+      console.error("Python server error:", pythonResponse.status, errorText);
       return NextResponse.json(
         { error: `Python server error: ${errorText}` },
         { status: pythonResponse.status }
@@ -43,10 +59,8 @@ export async function POST(request: NextRequest) {
 
     const result = await pythonResponse.json();
 
-    // ADD THIS: Log the full response
     console.log("Full Python response:", JSON.stringify(result, null, 2));
 
-    // Check what we actually got
     if (result.status === "success") {
       if (result.result) {
         console.log(
@@ -55,7 +69,6 @@ export async function POST(request: NextRequest) {
         );
         return NextResponse.json({ result: result.result });
       } else if (result.results) {
-        // Multi-page PDF
         console.log(`Multi-page result: ${result.total_pages} pages`);
         const combinedText = result.results
           .map((r: any) => r.text)
@@ -64,7 +77,6 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // If we get here, something unexpected happened
     console.error("Unexpected response structure:", result);
     return NextResponse.json(
       {
